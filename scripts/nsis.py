@@ -18,15 +18,23 @@ def signcode(path):
         return
     subprocess.run([cmd, path])
 
+def find_runtime_deps(exe_or_dll):
+    # DLLs loaded with LoadLibrary() do not appear in the import table.
+    # sdl2-compat provides SDL2.dll but loads SDL3.dll at run time.
+    if os.path.basename(exe_or_dll).lower() == "sdl2.dll":
+        with open(exe_or_dll, "rb") as f:
+            if b"SDL3.dll" in f.read():
+                return ["SDL3.dll"]
+    return []
+
 def find_deps(exe_or_dll, search_path, analyzed_deps):
     deps = [exe_or_dll]
     output = subprocess.check_output(["objdump", "-p", exe_or_dll], text=True)
-    output = output.split("\n")
-    for line in output:
-        if not line.lstrip().startswith("DLL Name: "):
-            continue
-
-        dep = line.split("DLL Name: ")[1].strip()
+    names = [line.split("DLL Name: ")[1].strip()
+             for line in output.split("\n")
+             if line.lstrip().startswith("DLL Name: ")]
+    names += find_runtime_deps(exe_or_dll)
+    for dep in names:
         if dep in analyzed_deps:
             continue
 
