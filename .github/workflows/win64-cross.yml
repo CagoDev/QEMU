@@ -1,0 +1,131 @@
+# Private build helper for this fork; not intended for upstream.
+#
+# Mirrors the "cross-win64-system" job from .gitlab-ci.d/crossbuilds.yml:
+# build QEMU for Windows x86_64 inside the official fedora-win64-cross
+# container and package it with "make installer".
+
+name: win64-cross
+
+on:
+  push:
+    branches:
+      - whpx-nested-fix
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label
+        type: string
+        default: warp-ubuntu-2404-x64-16x
+      disable_sdl:
+        description: Configure with --disable-sdl (avoid the sdl2-compat / SDL3.dll packaging issue)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: win64-cross-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'warp-ubuntu-2404-x64-16x' }}
+    timeout-minutes: 90
+    env:
+      IMAGE: qemu-fedora-win64-cross
+      # shown by "-version" as "QEMU emulator version X.Y.Z (<pkgversion>)"
+      PKGVERSION: cago-whpx-nested
+      # push events have no inputs, so default to disabling SDL there too
+      DISABLE_SDL: ${{ github.event_name != 'workflow_dispatch' || inputs.disable_sdl }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # full history and tags so "git describe" gives a meaningful version
+          fetch-depth: 0
+
+      - name: Build container image
+        run: |
+          docker build -t "$IMAGE" \
+            -f tests/docker/dockerfiles/fedora-win64-cross.docker \
+            tests/docker/dockerfiles
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ccache
+          key: ccache-win64-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-win64-${{ github.ref_name }}-
+            ccache-win64-
+
+      - name: Configure, build and package
+        run: |
+          EXTRA=""
+          if [ "$DISABLE_SDL" = "true" ]; then
+            EXTRA="--disable-sdl --disable-sdl-image"
+          fi
+          docker run --rm \
+            -v "$PWD:/src" -w /src \
+            -e EXTRA="$EXTRA" \
+            -e PKGVERSION="$PKGVERSION" \
+            "$IMAGE" bash -euxo pipefail -c '
+              git config --global --add safe.directory /src
+              export CCACHE_BASEDIR=/src
+              export CCACHE_DIR=/src/ccache
+              export CCACHE_MAXSIZE=500M
+              export PATH="$CCACHE_WRAPPERSDIR:$PATH"
+              ccache --zero-stats
+
+              mkdir -p build
+              cd build
+              ../configure --enable-werror --disable-docs --disable-user \
+                --enable-fdt=internal --disable-plugins --enable-slirp \
+                --enable-whpx --enable-tools \
+                --target-list=x86_64-softmmu \
+                --with-pkgversion="$PKGVERSION" \
+                $QEMU_CONFIGURE_OPTS $EXTRA
+              make -j"$(nproc)"
+
+              # Fail early if anything we rely on went missing
+              grep -q "^#define CONFIG_WHPX 1" x86_64-softmmu-config-target.h
+              grep -q "\"$PKGVERSION\"" qemu-version.h
+              for f in qemu-system-x86_64.exe qemu-system-x86_64w.exe \
+                       qemu-img.exe pc-bios/edk2-x86_64-code.fd \
+                       pc-bios/edk2-x86_64-secure-code.fd; do
+                test -s "$f" || { echo "missing: $f"; exit 1; }
+              done
+
+              make installer
+
+              version="$(git describe --match "v[0-9]*" 2>/dev/null || git rev-parse --short HEAD)"
+              mv -v qemu-setup*.exe "qemu-setup-${version}.exe"
+              ccache --show-stats
+
+              # Diagnostics for the SDL3.dll packaging issue: the installer only
+              # bundles DLLs found in import tables, so an sdl2-compat SDL2.dll
+              # (which loads SDL3.dll at run time) ends up without SDL3.dll.
+              dlldir=/usr/x86_64-w64-mingw32/sys-root/mingw/bin
+              echo "== SDL DLLs in $dlldir"
+              ls -l "$dlldir"/SDL*.dll || true
+              if grep -q -a "SDL3.dll" "$dlldir/SDL2.dll" 2>/dev/null; then
+                echo "::warning::SDL2.dll in the container is sdl2-compat (needs SDL3.dll at run time)"
+              fi
+              echo "== qemu-system-x86_64.exe imports"
+              x86_64-w64-mingw32-objdump -p qemu-system-x86_64.exe | grep "DLL Name" | sort
+            '
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-setup-win64
+          path: build/qemu-setup-*.exe
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-logs
+          path: build/meson-logs
+          if-no-files-found: ignore
