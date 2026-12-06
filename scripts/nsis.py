@@ -27,7 +27,14 @@ def find_runtime_deps(exe_or_dll):
                 return ["SDL3.dll"]
     return []
 
-def find_deps(exe_or_dll, search_path, analyzed_deps):
+def find_dll(name, search_paths):
+    for path in search_paths:
+        dll = os.path.join(path, name)
+        if os.path.exists(dll):
+            return dll
+    return None
+
+def find_deps(exe_or_dll, search_paths, analyzed_deps):
     deps = [exe_or_dll]
     output = subprocess.check_output(["objdump", "-p", exe_or_dll], text=True)
     names = [line.split("DLL Name: ")[1].strip()
@@ -38,14 +45,14 @@ def find_deps(exe_or_dll, search_path, analyzed_deps):
         if dep in analyzed_deps:
             continue
 
-        dll = os.path.join(search_path, dep)
-        if not os.path.exists(dll):
+        dll = find_dll(dep, search_paths)
+        if not dll:
             # assume it's a Windows provided dll, skip it
             continue
 
         analyzed_deps.add(dep)
         # locate the dll dependencies recursively
-        analyzed_deps, rdeps = find_deps(dll, search_path, analyzed_deps)
+        analyzed_deps, rdeps = find_deps(dll, search_paths, analyzed_deps)
         deps.extend(rdeps)
 
     return analyzed_deps, deps
@@ -95,8 +102,10 @@ def main():
                 !insertmacro MUI_DESCRIPTION_TEXT ${{Section_{0}}} "{1}"
                 """.format(arch, desc))
 
-        search_path = args.dlldir
-        print("Searching '%s' for the dependent dlls ..." % search_path)
+        # DLLs built from meson subprojects (e.g. libslirp-0.dll) are
+        # installed next to the executables, not in the toolchain's dlldir
+        search_paths = [args.dlldir, destdir + prefix]
+        print("Searching %s for the dependent dlls ..." % search_paths)
         dlldir = os.path.join(destdir + prefix, "dll")
         os.mkdir(dlldir)
 
@@ -105,7 +114,7 @@ def main():
             signcode(exe)
 
             # find all dll dependencies
-            analyzed_deps, deps = find_deps(exe, search_path, analyzed_deps)
+            analyzed_deps, deps = find_deps(exe, search_paths, analyzed_deps)
             deps = set(deps)
             deps.remove(exe)
 
